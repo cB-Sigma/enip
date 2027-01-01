@@ -136,58 +136,69 @@ type view struct {
 	bit      int // a BOOL member's bit in data[0]; -1 otherwise
 }
 
-// resolve finds a tag, or a member path into a structure tag ("Tag.A.B"),
-// ignoring case; s.mu held.
-func (s *Server) resolve(name string) (*view, bool) {
-	if t := s.tags[tagKey(name)]; t != nil {
-		return &view{typ: t.Type, data: t.Data, elements: t.Elements, ro: t.ReadOnly, bit: -1}, true
-	}
-	parts := strings.Split(name, ".")
-	for i := len(parts) - 1; i >= 1; i-- {
-		t := s.tags[tagKey(strings.Join(parts[:i], "."))]
-		if t == nil || !t.Type.IsStruct() {
+// step is one name of a tag path with the element index after it, -1 when
+// there is none.
+type step struct {
+	name string
+	at   int
+}
+
+// resolve finds a tag, or a member path into a structure tag
+// ("Tag[1].A[2].B"), ignoring case. Each index on the way to a member picks
+// that array's element (the first without one); the last name's index is
+// left for the caller, as at. status is what a path that leads nowhere is
+// answered with: path unknown, or the vendor status with extended 0x2105
+// for an index past the end. s.mu held.
+func (s *Server) resolve(path []step) (v *view, at int, status byte) {
+	for i := len(path); i >= 1; i-- {
+		names := make([]string, i)
+		indexed := false // before the last of these names: not one tag's name
+		for k, p := range path[:i] {
+			names[k] = p.name
+			indexed = indexed || k < i-1 && p.at >= 0
+		}
+		t := s.tags[tagKey(strings.Join(names, "."))]
+		if t == nil || indexed {
 			continue
 		}
-		def := s.structs[t.Type.Handle]
-		data := t.Data
-		if def == nil || len(data) < def.Size {
-			return nil, false
+		v = &view{typ: t.Type, data: t.Data, elements: t.Elements, ro: t.ReadOnly, bit: -1}
+		for k, p := range path[i:] {
+			if v, status = s.member(v, path[i+k-1].at, p.name); status != 0 {
+				return nil, 0, status
+			}
 		}
-		data = data[:def.Size]
-		for j, mn := range parts[i:] {
-			var f *Field
-			for k := range def.Fields {
-				if strings.EqualFold(def.Fields[k].Name, mn) {
-					f = &def.Fields[k]
-					break
-				}
-			}
-			if f == nil {
-				return nil, false
-			}
-			last := j == len(parts[i:])-1
-			n := max(f.Array, 1)
-			sz := s.sizeOf(f.Type)
-			if f.Type.Code == enip.TypeBOOL && f.Array == 0 {
-				if !last || f.Offset >= len(data) {
-					return nil, false
-				}
-				return &view{typ: f.Type, data: data[f.Offset : f.Offset+1], elements: 1, ro: t.ReadOnly, bit: f.Bit}, true
-			}
-			if sz == 0 || f.Offset+sz*n > len(data) {
-				return nil, false
-			}
-			if last {
-				return &view{typ: f.Type, data: data[f.Offset : f.Offset+sz*n], elements: n, ro: t.ReadOnly, bit: -1}, true
-			}
-			if !f.Type.IsStruct() || s.structs[f.Type.Handle] == nil {
-				return nil, false
-			}
-			def = s.structs[f.Type.Handle]
-			data = data[f.Offset : f.Offset+def.Size]
-		}
+		return v, max(path[len(path)-1].at, 0), 0
 	}
-	return nil, false
+	return nil, 0, enip.StatusPathUnknown
+}
+
+// member is the member name of element at (-1: the first) of v; s.mu held.
+func (s *Server) member(v *view, at int, name string) (*view, byte) {
+	def := s.structs[v.typ.Handle]
+	if !v.typ.IsStruct() || def == nil {
+		return nil, enip.StatusPathUnknown
+	}
+	at = max(at, 0)
+	if at >= max(v.elements, 1) || (at+1)*def.Size > len(v.data) {
+		return nil, enip.StatusVendor
+	}
+	data := v.data[at*def.Size : (at+1)*def.Size]
+	for _, f := range def.Fields {
+		if !strings.EqualFold(f.Name, name) {
+			continue
+		}
+		m := &view{typ: f.Type, elements: max(f.Array, 1), ro: v.ro, bit: -1}
+		sz := s.sizeOf(f.Type) * m.elements
+		if f.Type.Code == enip.TypeBOOL && f.Array == 0 {
+			sz, m.bit = 1, f.Bit
+		}
+		if sz == 0 || f.Offset+sz > len(data) {
+			return nil, enip.StatusPathUnknown
+		}
+		m.data = data[f.Offset : f.Offset+sz]
+		return m, 0
+	}
+	return nil, enip.StatusPathUnknown
 }
 
 // symbolType is the Symbol object's type word of a tag: an atomic code or
@@ -432,23 +443,28 @@ func (s *Server) tagNameOfInstance(inst uint32) (string, bool) {
 
 // parsePath reads a tag path: symbolic segments, a Symbol instance
 // (class 0x6B, instance n) in place of the tag's name, and element
-// segments; s.mu held.
-func (s *Server) parsePath(p []byte) (string, int, bool) {
-	var names []string
-	idx := 0
+// segments, each of which belongs to the name before it; s.mu held.
+func (s *Server) parsePath(p []byte) ([]step, bool) {
+	var path []step
+	add := func(name string) {
+		for _, n := range strings.Split(name, ".") {
+			path = append(path, step{n, -1})
+		}
+	}
 	le := binary.LittleEndian
 	for len(p) > 0 {
+		idx := -1
 		switch p[0] {
 		case 0x91:
-			if len(p) < 2 || len(p) < 2+int(p[1]) {
-				return "", 0, false
+			if len(p) < 2 || len(p) < 2+int(p[1])+int(p[1])%2 {
+				return nil, false
 			}
 			n := int(p[1])
-			names = append(names, string(p[2:2+n]))
+			add(string(p[2 : 2+n]))
 			p = p[2+n+n%2:]
 		case 0x20: // class
 			if len(p) < 2 || uint16(p[1]) != ClassSymbol {
-				return "", 0, false
+				return nil, false
 			}
 			p = p[2:]
 			var inst uint32
@@ -460,35 +476,44 @@ func (s *Server) parsePath(p []byte) (string, int, bool) {
 			case len(p) >= 6 && p[0] == 0x26:
 				inst, p = le.Uint32(p[2:]), p[6:]
 			default:
-				return "", 0, false
+				return nil, false
 			}
 			full, ok := s.tagNameOfInstance(inst)
 			if !ok {
-				return "", 0, false
+				return nil, false
 			}
 			// A program's symbolic segment before the instance is part
 			// of the full name already.
-			names = []string{full}
+			path = nil
+			add(full)
 		case 0x28:
 			if len(p) < 2 {
-				return "", 0, false
+				return nil, false
 			}
 			idx, p = int(p[1]), p[2:]
 		case 0x29:
 			if len(p) < 4 {
-				return "", 0, false
+				return nil, false
 			}
 			idx, p = int(le.Uint16(p[2:])), p[4:]
 		case 0x2A:
 			if len(p) < 6 {
-				return "", 0, false
+				return nil, false
 			}
-			idx, p = int(le.Uint32(p[2:])), p[6:]
+			// (Arrays here are far smaller: keep it an int everywhere.)
+			idx, p = int(min(le.Uint32(p[2:]), 1<<30)), p[6:]
 		default:
-			return "", 0, false
+			return nil, false
+		}
+		if idx >= 0 {
+			// Arrays have one dimension here, so one index for a name.
+			if len(path) == 0 || path[len(path)-1].at >= 0 {
+				return nil, false
+			}
+			path[len(path)-1].at = idx
 		}
 	}
-	return strings.Join(names, "."), idx, len(names) > 0
+	return path, len(path) > 0
 }
 
 // browsePath reads [0x91 "Program:X"] class 0x6B or 0x6C, instance.
@@ -496,7 +521,7 @@ func browsePath(p []byte) (program string, class uint16, inst uint32, ok bool) {
 	le := binary.LittleEndian
 	if len(p) >= 2 && p[0] == 0x91 {
 		n := int(p[1])
-		if len(p) < 2+n {
+		if len(p) < 2+n+n%2 {
 			return "", 0, 0, false
 		}
 		program = strings.TrimPrefix(string(p[2:2+n]), "Program:")
