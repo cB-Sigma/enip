@@ -717,17 +717,21 @@ func (s *Server) multiple(data []byte, limit int) []byte {
 func (s *Server) tagService(svc byte, path, d []byte, limit int) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	name, idx, ok := s.parsePath(path)
+	names, ok := s.parsePath(path)
 	if !ok {
 		return enip.MarshalResponse(svc, enip.StatusPathSegment, nil, nil)
 	}
-	t, found := s.resolve(name)
-	if !found {
-		return enip.MarshalResponse(svc, enip.StatusPathUnknown, nil, nil)
+	beyond := enip.MarshalResponse(svc, enip.StatusVendor, []uint16{0x2105}, nil)
+	t, idx, status := s.resolve(names)
+	switch status {
+	case 0:
+	case enip.StatusVendor:
+		return beyond
+	default:
+		return enip.MarshalResponse(svc, status, nil, nil)
 	}
 	le := binary.LittleEndian
 	esz := len(t.data) / max(t.elements, 1)
-	beyond := enip.MarshalResponse(svc, enip.StatusVendor, []uint16{0x2105}, nil)
 	switch svc {
 	case enip.SvcReadTag, enip.SvcReadTagFragmented:
 		if svc == enip.SvcReadTag {

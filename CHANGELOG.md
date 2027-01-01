@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## v0.3.0 (2027-01-01)
+
+- The adapter (`server`) reads and writes members of array elements:
+  `Lines[1].Parts[2]` and `Press.Zones[1].Low` pick the element at every
+  level. Before, one index was kept for the whole path, so a read or a
+  write could reach the member of element 0 and answer success, and a
+  scalar member of a later element was refused. An index past the end at
+  any level is answered 0xFF/0x2105. Found by @boeboe (#11).
+- The adapter refuses a second index for one array (`Levels[1,2]`) with a
+  path segment error: its arrays have one dimension. Before, the last
+  index was used.
 
 - `IOConn.Close` sends a Forward Close for its class 1 connection through
   the client's session, so the adapter ends the connection at once
